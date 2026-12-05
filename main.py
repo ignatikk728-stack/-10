@@ -1,7 +1,9 @@
-import random
+import sqlite3
 import sys
 from contextlib import closing
 
+import serial
+from serial.tools import list_ports
 from PyQt6 import QtCore, QtWidgets, uic
 
 import database
@@ -17,7 +19,9 @@ class Monitor(QtWidgets.QMainWindow):
         self.setWindowTitle("Контроль уровня шума")
         self.connection = connection
         self.session_id = None
-        self.timer = QtCore.QTimer(self, interval=1000)
+        self.arduino = None
+        self.pending = b""
+        self.timer = QtCore.QTimer(self, interval=50)
         self.timer.timeout.connect(self.sample)
         self.high = self.spin_low
         self.medium = self.spinBox_2
@@ -26,7 +30,13 @@ class Monitor(QtWidgets.QMainWindow):
         self.high.setPrefix("Высокий от ")
         self.medium.setPrefix("Средний от ")
         self.spinBox.hide()
-        self.statusbar.showMessage("Демонстрационный режим · случайные значения")
+        self.statusbar.addWidget(QtWidgets.QLabel("Порт Arduino"))
+        self.port = QtWidgets.QComboBox()
+        self.statusbar.addWidget(self.port)
+        self.refresh_button = QtWidgets.QPushButton("Обновить порты")
+        self.statusbar.addWidget(self.refresh_button)
+        self.refresh_button.clicked.connect(self.refresh_ports)
+        self.refresh_ports()
         self.pushButton.clicked.connect(self.start)
         self.pushButton_2.clicked.connect(self.stop)
         self.pushButton_2.setEnabled(False)
@@ -37,42 +47,110 @@ class Monitor(QtWidgets.QMainWindow):
         self.label_3.setText("—")
         self.label_8.setText("Мониторинг остановлен")
 
+    def refresh_ports(self):
+        previous = self.port.currentData()
+        self.port.clear()
+        ports = sorted(list_ports.comports())
+        if len(ports) != 1:
+            self.port.addItem("Выберите порт" if ports else "Порты не найдены")
+        for port in ports:
+            self.port.addItem(f"{port.device} · {port.description}", port.device)
+        index = self.port.findData(previous)
+        if previous is not None and index >= 0:
+            self.port.setCurrentIndex(index)
+
     def start(self):
         if self.medium.value() >= self.high.value():
             QtWidgets.QMessageBox.warning(
                 self, "Пороги", "Средний порог должен быть ниже высокого."
             )
             return
-        self.session_id = database.start_session(
-            self.connection, self.medium.value(), self.high.value()
-        )
+        device = self.port.currentData()
+        if device is None:
+            QtWidgets.QMessageBox.warning(
+                self, "Порт Arduino", "Подключите Arduino и выберите её порт."
+            )
+            return
+        try:
+            self.arduino = serial.Serial(device, baudrate=115200, timeout=0, write_timeout=0.1)
+            self.arduino.reset_input_buffer()
+            self.pending = b""
+            self.session_id = database.start_session(
+                self.connection, self.medium.value(), self.high.value()
+            )
+        except (OSError, sqlite3.Error) as error:
+            self.monitoring_error(error)
+            return
         self.set_running(True)
-        self.sample()
+        self.progressBar.setValue(0)
+        self.label_3.setText("—")
+        self.label_8.setText("Ожидание данных от Arduino")
         self.timer.start()
 
     def sample(self):
-        percent = random.randint(0, 100)
+        try:
+            count = min(self.arduino.in_waiting, 4096)
+            if not count:
+                return
+            data = self.arduino.read(count)
+            lines = (self.pending + data).split(b"\n")
+            self.pending = lines.pop()
+            if len(self.pending) > 32:
+                self.pending = b"?"
+            for line in lines:
+                prefix, _, value = line.rstrip(b"\r").partition(b":")
+                if prefix == b"NOISE" and 1 <= len(value) <= 3 and value.isdigit():
+                    percent = int(value)
+                    if percent <= 100:
+                        self.record_sample(percent)
+        except (OSError, sqlite3.Error) as error:
+            self.monitoring_error(error)
+
+    def record_sample(self, percent):
         level = database.record_measurement(self.connection, self.session_id, percent)
+        # A fresh Uno can reset when the USB port opens. Send thresholds after it reports data.
+        self.arduino.write(bytes((0xFF, self.medium.value(), self.high.value())))
         self.progressBar.setValue(percent)
         self.label_3.setText(f"{percent}%")
         self.label_8.setText(f"Уровень шума: {LEVELS[level]}")
         self.label_7.setText("Зуммер: включён" if level == "high" else "Зуммер: выключен")
 
     def stop(self):
-        if self.session_id is None:
-            return
+        errors = self.release_session()
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "Ошибка остановки", "\n".join(errors))
+
+    def monitoring_error(self, error):
+        details = "\n".join([str(error), *self.release_session()])
+        QtWidgets.QMessageBox.warning(self, "Ошибка мониторинга", details)
+
+    def release_session(self):
         self.timer.stop()
-        database.finish_session(self.connection, self.session_id)
-        self.session_id = None
+        errors = []
+        if self.arduino is not None:
+            try:
+                self.arduino.close()
+            except OSError as error:
+                errors.append(str(error))
+            self.arduino = None
+        if self.session_id is not None:
+            try:
+                database.finish_session(self.connection, self.session_id)
+            except sqlite3.Error as error:
+                errors.append(str(error))
+            self.session_id = None
         self.set_running(False)
         self.label_8.setText("Мониторинг остановлен")
         self.label_7.setText("Зуммер: выключен")
+        return errors
 
     def set_running(self, running):
         self.pushButton.setEnabled(not running)
         self.pushButton_2.setEnabled(running)
         self.high.setEnabled(not running)
         self.medium.setEnabled(not running)
+        self.port.setEnabled(not running)
+        self.refresh_button.setEnabled(not running)
 
     def history_dialog(self):
         dialog = QtWidgets.QDialog(self)
